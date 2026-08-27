@@ -1,7 +1,10 @@
 ﻿package com.weekd.miracastreceiver.airplay
 
 import android.media.MediaCodec
+import android.media.MediaCodecInfo
 import android.media.MediaFormat
+import android.os.Build
+import android.os.SystemClock
 import android.view.Surface
 import com.weekd.miracastreceiver.util.Logger
 
@@ -28,7 +31,29 @@ import com.weekd.miracastreceiver.util.Logger
  *   decoder.decodeNalUnit(nalUnitBytes)                    // call for each video chunk
  *   decoder.release()                                       // call when done
  */
-class VideoDecoder(private val outputSurface: Surface) {
+class VideoDecoder(
+    private val outputSurface: Surface,
+    private val performanceObserver: PerformanceObserver? = null,
+) {
+
+    /** Optional diagnostic observer; production decode behavior is unchanged when it is absent. */
+    interface PerformanceObserver {
+        fun onCodecConfigured(
+            codecName: String,
+            hardwareAccelerated: Boolean,
+            softwareOnly: Boolean,
+            lowLatencySupported: Boolean,
+            lowLatencyConfigured: Boolean,
+            formatSummary: String,
+        )
+
+        fun onOutputFormatChanged(formatSummary: String)
+        fun onCodecInputWait(durationNs: Long)
+        fun onCodecInputQueued(presentationTimeUs: Long, receivedNs: Long, queuedNs: Long)
+        fun onCodecInputDropped()
+        fun onCodecOutput(presentationTimeUs: Long, outputNs: Long)
+        fun onFrameReleased(presentationTimeUs: Long, releasedNs: Long)
+    }
 
     // The underlying hardware decoder — null until initialize() is called
     private var mediaCodec: MediaCodec? = null
@@ -60,6 +85,17 @@ class VideoDecoder(private val outputSurface: Surface) {
 
     @Volatile
     private var outputRunning = false
+
+    private val outputSignal = Object()
+
+    @Volatile
+    private var latestReleasedPtsUs = NO_OUTPUT_PTS
+
+    @Volatile
+    private var latestOutputWidth = 0
+
+    @Volatile
+    private var latestOutputHeight = 0
 
     /**
      * Initializes the MediaCodec decoder with the video stream parameters from the SDP.
@@ -134,18 +170,51 @@ class VideoDecoder(private val outputSurface: Surface) {
         // "video/avc" is the MIME type for H.264. Android will pick the best
         // available hardware decoder for this format.
         mediaCodec = MediaCodec.createDecoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+        val codec = mediaCodec!!
+        val codecInfo = codec.codecInfo
+        val codecName = codec.name
+        val softwareOnly = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            codecInfo.isSoftwareOnly
+        } else {
+            codecName.contains("google", ignoreCase = true) ||
+                codecName.startsWith("c2.android", ignoreCase = true)
+        }
+        val hardwareAccelerated = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            codecInfo.isHardwareAccelerated
+        } else {
+            !softwareOnly
+        }
+        val lowLatencySupported = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            runCatching {
+                codecInfo.getCapabilitiesForType(MediaFormat.MIMETYPE_VIDEO_AVC)
+                    .isFeatureSupported(MediaCodecInfo.CodecCapabilities.FEATURE_LowLatency)
+            }.getOrDefault(false)
+        } else {
+            false
+        }
 
         // Configure the decoder:
         // - format: what the input will look like (H.264, width, height, SPS/PPS)
         // - outputSurface: where decoded frames go (directly to screen — no intermediate copy)
         // - crypto: null (we handle decryption before this point, if needed)
         // - flags: 0 (0 = decoder mode; CONFIGURE_FLAG_ENCODE would be for encoding)
-        mediaCodec!!.configure(format, outputSurface, null, 0)
-        mediaCodec!!.start()
+        codec.configure(format, outputSurface, null, 0)
+        codec.start()
+
+        performanceObserver?.onCodecConfigured(
+            codecName = codecName,
+            hardwareAccelerated = hardwareAccelerated,
+            softwareOnly = softwareOnly,
+            lowLatencySupported = lowLatencySupported,
+            lowLatencyConfigured = format.containsKey("low-latency") &&
+                runCatching { format.getInteger("low-latency") == 1 }.getOrDefault(false),
+            formatSummary = describeFormat(format),
+        )
 
         isInitialized = true
         startOutputThread()
-        Logger.i("H.264 decoder initialized successfully")
+        Logger.i("H.264 decoder initialized successfully: $codecName " +
+            "(hardware=$hardwareAccelerated lowLatencySupported=$lowLatencySupported)")
     }
 
     /** 启动输出线程：阻塞等待解码完成的帧并立即送显。 */
@@ -159,19 +228,37 @@ class VideoDecoder(private val outputSurface: Surface) {
                     // 阻塞等待而不是轮询：解码器一有输出就立刻返回，延迟最低
                     val index = codec.dequeueOutputBuffer(bufferInfo, OUTPUT_BUFFER_TIMEOUT_US)
                     when {
-                        index >= 0 -> codec.releaseOutputBuffer(index, true)
-                        index == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED ->
-                            publishOutputSize(codec.outputFormat)
+                        index >= 0 -> {
+                            val outputNs = SystemClock.elapsedRealtimeNanos()
+                            performanceObserver?.onCodecOutput(bufferInfo.presentationTimeUs, outputNs)
+                            codec.releaseOutputBuffer(index, true)
+                            performanceObserver?.onFrameReleased(
+                                bufferInfo.presentationTimeUs,
+                                SystemClock.elapsedRealtimeNanos(),
+                            )
+                            latestReleasedPtsUs = bufferInfo.presentationTimeUs
+                            synchronized(outputSignal) { outputSignal.notifyAll() }
+                        }
+                        index == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
+                            val outputFormat = codec.outputFormat
+                            publishOutputSize(outputFormat)
+                            performanceObserver?.onOutputFormatChanged(describeFormat(outputFormat))
+                        }
                         // INFO_TRY_AGAIN_LATER：超时无输出，继续等
                     }
                 } catch (e: IllegalStateException) {
                     if (outputRunning) {
                         Logger.e("VideoDecoder output thread: codec in error state", e)
                         isHealthy = false
+                        synchronized(outputSignal) { outputSignal.notifyAll() }
                     }
                     break
                 } catch (e: Exception) {
-                    if (outputRunning) Logger.e("VideoDecoder output thread error", e)
+                    if (outputRunning) {
+                        Logger.e("VideoDecoder output thread error", e)
+                        isHealthy = false
+                        synchronized(outputSignal) { outputSignal.notifyAll() }
+                    }
                     break
                 }
             }
@@ -179,6 +266,96 @@ class VideoDecoder(private val outputSurface: Surface) {
         }, "VideoDecoderOutput").apply {
             priority = Thread.MAX_PRIORITY      // 送显是延迟敏感路径
             start()
+        }
+    }
+
+    /** Stops only the synchronous output loop, leaving the configured codec allocated. */
+    private fun stopOutputThread() {
+        outputRunning = false
+        outputThread?.let { thread ->
+            runCatching { thread.join(500) }
+            if (thread.isAlive) Logger.w("VideoDecoder output thread did not exit in time")
+        }
+        outputThread = null
+    }
+
+    /**
+     * Reuses the existing codec for a new SPS/PPS pair.
+     *
+     * The first optimization reused this codec but MTK's synchronous OMX flush still blocked for
+     * roughly 330ms. This second experiment leaves the output loop and codec state running, queues
+     * only the new CSD, and relies on the immediately following IDR to establish clean references.
+     * The caller confirms both the probe PTS and output crop; false triggers the original rebuild.
+     */
+    fun tryQueueCsdReconfigure(spsBytes: ByteArray, ppsBytes: ByteArray): Boolean {
+        val codec = mediaCodec ?: return false
+        if (!isInitialized || !isHealthy) return false
+
+        return try {
+            val codecConfig = ByteArray(spsBytes.size + ppsBytes.size)
+            System.arraycopy(spsBytes, 0, codecConfig, 0, spsBytes.size)
+            System.arraycopy(ppsBytes, 0, codecConfig, spsBytes.size, ppsBytes.size)
+
+            val inputIndex = codec.dequeueInputBuffer(INPUT_BUFFER_TIMEOUT_US)
+            if (inputIndex < 0) {
+                Logger.w("MediaCodec returned no input buffer for runtime CSD — rebuilding")
+                return false
+            }
+            val inputBuffer = codec.getInputBuffer(inputIndex)
+                ?: throw IllegalStateException("Codec returned null input buffer for updated CSD")
+            inputBuffer.clear()
+            inputBuffer.put(codecConfig)
+            codec.queueInputBuffer(
+                inputIndex,
+                0,
+                codecConfig.size,
+                0L,
+                MediaCodec.BUFFER_FLAG_CODEC_CONFIG,
+            )
+            Logger.i("MediaCodec runtime CSD queued without flush (${codecConfig.size}B)")
+            true
+        } catch (e: Exception) {
+            Logger.w("MediaCodec runtime CSD reconfigure failed — falling back to rebuild: ${e.message}")
+            isHealthy = false
+            synchronized(outputSignal) { outputSignal.notifyAll() }
+            false
+        }
+    }
+
+    /** Waits until the new IDR is released and the decoder reports the expected display crop. */
+    fun awaitReconfiguredFrame(
+        presentationTimeUs: Long,
+        expectedWidth: Int,
+        expectedHeight: Int,
+        timeoutMs: Long,
+    ): Boolean {
+        val deadlineNs = SystemClock.elapsedRealtimeNanos() + timeoutMs * 1_000_000L
+        synchronized(outputSignal) {
+            fun outputMatches(): Boolean =
+                (expectedWidth <= 0 || latestOutputWidth == expectedWidth) &&
+                    (expectedHeight <= 0 || latestOutputHeight == expectedHeight)
+
+            while (isHealthy && (latestReleasedPtsUs < presentationTimeUs || !outputMatches())) {
+                val remainingNs = deadlineNs - SystemClock.elapsedRealtimeNanos()
+                if (remainingNs <= 0L) break
+                val waitMs = remainingNs / 1_000_000L
+                val waitNs = (remainingNs % 1_000_000L).toInt()
+                try {
+                    outputSignal.wait(waitMs, waitNs)
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    break
+                }
+            }
+            val confirmed = isHealthy && latestReleasedPtsUs >= presentationTimeUs && outputMatches()
+            if (!confirmed) {
+                Logger.w(
+                    "Runtime CSD probe failed: healthy=$isHealthy releasedPts=$latestReleasedPtsUs " +
+                        "expectedPts=$presentationTimeUs output=${latestOutputWidth}x$latestOutputHeight " +
+                        "expected=${expectedWidth}x$expectedHeight",
+                )
+            }
+            return confirmed
         }
     }
 
@@ -199,10 +376,14 @@ class VideoDecoder(private val outputSurface: Surface) {
      * @param nalUnit The raw NAL unit bytes (without the RTP header).
      * @param presentationTimeUs Presentation timestamp in microseconds (for A/V sync).
      */
-    fun decodeNalUnit(nalUnit: ByteArray, presentationTimeUs: Long) {
+    fun decodeNalUnit(
+        nalUnit: ByteArray,
+        presentationTimeUs: Long,
+        receivedNs: Long = SystemClock.elapsedRealtimeNanos(),
+    ): Boolean {
         val codec = mediaCodec ?: run {
             Logger.w("decodeNalUnit() called but decoder not initialized")
-            return
+            return false
         }
 
         try {
@@ -211,7 +392,9 @@ class VideoDecoder(private val outputSurface: Surface) {
 
             // Wait for an input buffer. Longer than before: on a modest SoC the decoder can
             // briefly fall behind, and waiting beats dropping (which corrupts the stream).
+            val waitStartNs = SystemClock.elapsedRealtimeNanos()
             val inputBufferIndex = codec.dequeueInputBuffer(INPUT_BUFFER_TIMEOUT_US)
+            performanceObserver?.onCodecInputWait(SystemClock.elapsedRealtimeNanos() - waitStartNs)
 
             if (inputBufferIndex >= 0) {
                 // We got an input buffer — fill it with the NAL unit bytes
@@ -228,18 +411,28 @@ class VideoDecoder(private val outputSurface: Surface) {
                     presentationTimeUs,
                     0                  // flags: 0 = normal frame (not end-of-stream)
                 )
+                performanceObserver?.onCodecInputQueued(
+                    presentationTimeUs,
+                    receivedNs,
+                    SystemClock.elapsedRealtimeNanos(),
+                )
+                return true
             } else {
                 // No input buffer available — the decoder is catching up.
                 // Drop this NAL unit to avoid building up backlog (prefer low latency).
                 Logger.v("VideoDecoder: no input buffer available, dropping NAL unit")
+                performanceObserver?.onCodecInputDropped()
             }
         } catch (e: IllegalStateException) {
             // MediaCodec is now in the error state and cannot recover — flag for recreation.
             Logger.e("VideoDecoder entered error state — will recreate", e)
             isHealthy = false
+            performanceObserver?.onCodecInputDropped()
         } catch (e: Exception) {
             Logger.e("Error decoding NAL unit", e)
+            performanceObserver?.onCodecInputDropped()
         }
+        return false
     }
 
     /*
@@ -261,8 +454,30 @@ class VideoDecoder(private val outputSurface: Surface) {
         if (isPlausibleSize(w, h)) {
             StreamStats.videoWidth = w
             StreamStats.videoHeight = h
+            latestOutputWidth = w
+            latestOutputHeight = h
+            synchronized(outputSignal) { outputSignal.notifyAll() }
             Logger.i("Video output size ${w}x$h")
         }
+    }
+
+    /** Stable, explicit format fields for device-side diagnostics; absent keys remain visible. */
+    private fun describeFormat(format: MediaFormat): String {
+        fun intValue(key: String): String =
+            if (!format.containsKey(key)) "unset"
+            else runCatching { format.getInteger(key).toString() }.getOrDefault("unreadable")
+
+        val mime = runCatching { format.getString(MediaFormat.KEY_MIME) }.getOrNull() ?: "unset"
+        val color = if (format.containsKey(MediaFormat.KEY_COLOR_FORMAT)) {
+            intValue(MediaFormat.KEY_COLOR_FORMAT)
+        } else {
+            "surface(unset)"
+        }
+        return "mime=$mime width=${intValue(MediaFormat.KEY_WIDTH)} " +
+            "height=${intValue(MediaFormat.KEY_HEIGHT)} frameRate=${intValue(MediaFormat.KEY_FRAME_RATE)} " +
+            "bitrate=${intValue(MediaFormat.KEY_BIT_RATE)} profile=${intValue(MediaFormat.KEY_PROFILE)} " +
+            "level=${intValue(MediaFormat.KEY_LEVEL)} colorFormat=$color " +
+            "maxInputSize=${intValue(MediaFormat.KEY_MAX_INPUT_SIZE)}"
     }
 
     /**
@@ -281,12 +496,7 @@ class VideoDecoder(private val outputSurface: Surface) {
         // 必须先停掉输出线程并等它真正退出，再释放 codec。
         // 一边 dequeueOutputBuffer 一边 release 会在 native 层销毁仍在使用的互斥量，
         // 直接 SIGABRT 崩掉整个进程（AudioStreamServer 里踩过同类问题）。
-        outputRunning = false
-        outputThread?.let { thread ->
-            runCatching { thread.join(500) }
-            if (thread.isAlive) Logger.w("VideoDecoder output thread did not exit in time")
-        }
-        outputThread = null
+        stopOutputThread()
 
         try {
             mediaCodec?.stop()
@@ -311,6 +521,7 @@ class VideoDecoder(private val outputSurface: Surface) {
         private const val OUTPUT_BUFFER_TIMEOUT_US = 20_000L
 
         private const val INPUT_BUFFER_TIMEOUT_US = 100_000L
+        private const val NO_OUTPUT_PTS = Long.MIN_VALUE
 
         /**
          * Parses the H.264 SPS NAL unit to extract the actual video resolution.
@@ -505,4 +716,3 @@ class VideoDecoder(private val outputSurface: Surface) {
         }
     }
 }
-

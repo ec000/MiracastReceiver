@@ -1,6 +1,8 @@
 ﻿package com.weekd.miracastreceiver.airplay.handshake
 
 import android.view.Surface
+import android.os.SystemClock
+import com.weekd.miracastreceiver.airplay.AirPlayPerf
 import com.weekd.miracastreceiver.airplay.StreamStats
 import com.weekd.miracastreceiver.airplay.VideoDecoder
 import com.weekd.miracastreceiver.util.Logger
@@ -40,11 +42,16 @@ class MirrorStreamServer(
 ) {
     private sealed class Item
     private class Config(val sps: ByteArray, val pps: ByteArray) : Item()
-    private class Frame(val annexB: ByteArray) : Item()
+    private class Frame(
+        val annexB: ByteArray,
+        val receivedNs: Long,
+        val enqueuedNs: Long,
+    ) : Item()
 
     private val cipher = MirrorCrypto.streamCipher(aesKey, ecdhSecret, streamConnectionId)
     private val serverSocket = ServerSocket(0)            // OS-assigned free port
     private val queue = ArrayBlockingQueue<Item>(QUEUE_CAPACITY)
+    private val perf = AirPlayPerf(QUEUE_CAPACITY)
 
     @Volatile private var running = false
     @Volatile private var client: Socket? = null
@@ -62,12 +69,17 @@ class MirrorStreamServer(
     // Set by the reader thread when a frame is dropped under load; the decoder thread then skips
     // frames until the next keyframe (IDR) so it never decodes a reference-broken, corrupt stream.
     @Volatile private var awaitingKeyframe = false
+    private var reconfigureProbeStartNs = 0L
+    private var reconfigureTarget = "unknown"
+    private var reconfigureTargetWidth = 0
+    private var reconfigureTargetHeight = 0
 
     /** The OS-assigned TCP port macOS should connect to (returned in the SETUP response). */
     val dataPort: Int get() = serverSocket.localPort
 
     fun start(scope: CoroutineScope) {
         running = true
+        perf.start()
         scope.launch(Dispatchers.IO) { runReader() }
         scope.launch(Dispatchers.IO) { runDecoder() }
     }
@@ -77,6 +89,7 @@ class MirrorStreamServer(
         runCatching { client?.close() }
         runCatching { serverSocket.close() }
         queue.clear()
+        perf.onQueueCleared()
         Logger.i("MirrorStreamServer stopped")
     }
 
@@ -89,6 +102,7 @@ class MirrorStreamServer(
             val input = socket.getInputStream()
             val header = ByteArray(128)
             while (running && !socket.isClosed) {
+                val readStartNs = SystemClock.elapsedRealtimeNanos()
                 if (!readFully(input, header, 128)) break
                 val payloadSize = leInt(header, 0)
                 val payloadType = leShort(header, 4) and 0xFF
@@ -98,15 +112,31 @@ class MirrorStreamServer(
                 }
                 val payload = ByteArray(payloadSize)
                 if (!readFully(input, payload, payloadSize)) break
+                val receivedNs = SystemClock.elapsedRealtimeNanos()
+                perf.onPacketReceived(payloadSize, payloadType, readStartNs, receivedNs)
                 StreamStats.videoBytesTotal += payloadSize
                 when (payloadType) {
                     0 -> {
                         // ALWAYS advance the AES-CTR keystream, in order, for every video payload —
                         // skipping any packet desyncs the keystream and corrupts all later frames.
-                        val annexB = MirrorCrypto.avccToAnnexB(cipher.update(payload))
-                        if (annexB.isNotEmpty()) enqueue(Frame(annexB))
+                        val decryptStartNs = SystemClock.elapsedRealtimeNanos()
+                        val decrypted = cipher.update(payload)
+                        val decryptEndNs = SystemClock.elapsedRealtimeNanos()
+                        perf.onAesCtrDecrypt(decryptEndNs - decryptStartNs)
+
+                        val assemblyStartNs = decryptEndNs
+                        val annexB = MirrorCrypto.avccToAnnexB(decrypted)
+                        inspectNalUnits(annexB)
+                        perf.onNalAssembly(SystemClock.elapsedRealtimeNanos() - assemblyStartNs)
+                        if (annexB.isNotEmpty()) {
+                            enqueue(Frame(annexB, receivedNs, SystemClock.elapsedRealtimeNanos()))
+                        }
                     }
-                    1 -> parseConfig(payload)?.let { enqueue(it) }
+                    1 -> parseConfig(payload)?.let {
+                        perf.onNalUnit(7)
+                        perf.onNalUnit(8)
+                        enqueue(it)
+                    }
                     else -> Logger.v("Mirror: ignoring payload type $payloadType ($payloadSize B)")
                 }
             }
@@ -123,12 +153,14 @@ class MirrorStreamServer(
         framesIn++
         StreamStats.videoFramesTotal++
         if (!queue.offer(item)) {
-            queue.poll()
+            val dropped = queue.poll()
             queue.offer(item)
             framesDropped++
+            perf.onQueueItemDropped(dropped is Frame)
             awaitingKeyframe = true        // a frame was lost — resync the decoder at the next IDR
         }
         StreamStats.videoQueue = queue.size
+        perf.onEnqueued(queue.size)
         if (framesIn % 300 == 0) {
             val now = System.currentTimeMillis()
             if (lastStatMs != 0L) StreamStats.videoFps = (300_000L / (now - lastStatMs).coerceAtLeast(1)).toInt()
@@ -155,9 +187,14 @@ class MirrorStreamServer(
         try {
             while (running) {
                 val item = queue.poll(200, TimeUnit.MILLISECONDS) ?: continue
+                val dequeuedNs = SystemClock.elapsedRealtimeNanos()
+                perf.onDequeued(queue.size)
                 when (item) {
                     is Config -> configureDecoder(item.sps, item.pps)
-                    is Frame -> decodeFrame(item.annexB)
+                    is Frame -> {
+                        perf.onFrameDequeued(item.enqueuedNs, dequeuedNs)
+                        decodeFrame(item)
+                    }
                 }
             }
         } catch (e: Exception) {
@@ -165,17 +202,45 @@ class MirrorStreamServer(
         } finally {
             decoder?.release()
             decoder = null
+            perf.stop()
         }
     }
 
     private fun configureDecoder(sps: ByteArray, pps: ByteArray) {
-        // New SPS/PPS (or first config) — cache it and (re)build against the current surface.
+        // New SPS/PPS (or first config) — cache it and attach it to the current surface.
         val d = decoder
         val surface = awaitSurface()
         if (d != null && d.isHealthy && sps.contentEquals(lastSps) && pps.contentEquals(lastPps) &&
             surface === configuredSurface) return
         lastSps = sps
         lastPps = pps
+
+        // Second optimization variable: submit new CSD without MTK's ~330ms synchronous flush.
+        // The next IDR and its output crop are probed; any rejection falls back to a full rebuild.
+        if (d != null && d.isHealthy && surface === configuredSurface) {
+            val sc = MirrorCrypto.START_CODE
+            val startedNs = SystemClock.elapsedRealtimeNanos()
+            val parsedTarget = VideoDecoder.parseSpsResolution(sc + sps)
+            val target = parsedTarget?.let { "${it.first}x${it.second}" } ?: "unknown"
+            val queued = d.tryQueueCsdReconfigure(sc + sps, sc + pps)
+            val elapsedNs = SystemClock.elapsedRealtimeNanos() - startedNs
+            if (queued) {
+                reconfigureProbeStartNs = startedNs
+                reconfigureTarget = target
+                reconfigureTargetWidth = parsedTarget?.first ?: 0
+                reconfigureTargetHeight = parsedTarget?.second ?: 0
+                awaitingKeyframe = true
+                perf.onCodecReconfigure(
+                    AirPlayPerf.ReconfigureEvent.ATTEMPT_QUEUED,
+                    elapsedNs,
+                    target,
+                )
+                Logger.i("Mirror: queued no-flush CSD for $target; awaiting probe IDR + output crop")
+                return
+            }
+            perf.onCodecReconfigure(AirPlayPerf.ReconfigureEvent.FALLBACK, elapsedNs, target)
+            perf.onCodecTimingReset("csd_queue_failed_rebuild")
+        }
         rebuildDecoder(surface)
     }
 
@@ -186,6 +251,7 @@ class MirrorStreamServer(
      * frame (frames are dropped until then).
      */
     private fun rebuildDecoder(surface: Surface?) {
+        reconfigureProbeStartNs = 0L
         decoder?.release()
         decoder = null
         configuredSurface = surface
@@ -194,13 +260,14 @@ class MirrorStreamServer(
         if (surface == null) return                            // backgrounded — wait for the surface to return
         if (!surface.isValid) return
         val sc = MirrorCrypto.START_CODE
-        decoder = VideoDecoder(surface).also { it.initialize(sc + sps, sc + pps, width, height) }
+        decoder = VideoDecoder(surface, perf).also { it.initialize(sc + sps, sc + pps, width, height) }
         awaitingKeyframe = true                                // a fresh decoder must start at an IDR
         StreamStats.videoRes = "${width}x${height}"
         Logger.i("Mirror decoder (re)built for surface (sps=${sps.size}B pps=${pps.size}B)")
     }
 
-    private fun decodeFrame(annexB: ByteArray) {
+    private fun decodeFrame(frame: Frame) {
+        val annexB = frame.annexB
         // Re-attach to the live Surface if it changed (the app was backgrounded and returned, so the
         // SurfaceView made a new Surface). Without this, video stays black after foregrounding.
         val liveSurface = surfaceProvider()
@@ -208,22 +275,102 @@ class MirrorStreamServer(
             Logger.i("Mirror: surface ${if (liveSurface == null) "lost" else "changed"} — re-attaching decoder")
             rebuildDecoder(liveSurface)
         }
-        val d = decoder ?: return                              // need surface + SPS/PPS first
-        if (!d.isHealthy) {                                    // error state — drop, await next config
-            Logger.w("Mirror: decoder unhealthy — dropping, awaiting new SPS/PPS")
-            d.release(); decoder = null; configuredSurface = null; lastSps = null; lastPps = null
+        var d = decoder ?: run {                               // need surface + SPS/PPS first
+            perf.onFrameDropped(AirPlayPerf.DropReason.NO_DECODER)
             return
+        }
+        if (!d.isHealthy) {                                    // error state — drop, await next config
+            if (reconfigureProbeStartNs != 0L) {
+                val elapsedNs = SystemClock.elapsedRealtimeNanos() - reconfigureProbeStartNs
+                perf.onCodecReconfigure(
+                    AirPlayPerf.ReconfigureEvent.FALLBACK,
+                    elapsedNs,
+                    reconfigureTarget,
+                )
+                Logger.w("Mirror: in-place codec reconfigure entered error state — rebuilding")
+                perf.onCodecTimingReset("csd_codec_error_rebuild")
+                rebuildDecoder(liveSurface)
+                d = decoder ?: run {
+                    perf.onFrameDropped(AirPlayPerf.DropReason.NO_DECODER)
+                    return
+                }
+            } else {
+                Logger.w("Mirror: decoder unhealthy — dropping, awaiting new SPS/PPS")
+                perf.onFrameDropped(AirPlayPerf.DropReason.NO_DECODER)
+                d.release(); decoder = null; configuredSurface = null; lastSps = null; lastPps = null
+                return
+            }
         }
         if (awaitingKeyframe) {
             // After a dropped frame the stream is reference-broken; skip until the next IDR so we
             // don't feed the decoder predicted frames with missing references (which smear/blocky).
-            if (!isKeyframe(annexB)) return
+            if (!isKeyframe(annexB)) {
+                perf.onFrameDropped(AirPlayPerf.DropReason.AWAITING_IDR)
+                return
+            }
             awaitingKeyframe = false
             Logger.i("Mirror: resynced on keyframe after a dropped frame")
         }
         if (framePtsUs == 0L) Logger.i("Mirror: first video frame fed to decoder (${annexB.size}B)")
-        d.decodeNalUnit(annexB, framePtsUs)
+        val ptsUs = framePtsUs
+        val queued = d.decodeNalUnit(annexB, ptsUs, frame.receivedNs)
+
+        // Runtime CSD may be accepted but ignored by a vendor codec. Confirm the first new IDR is
+        // released with the target output crop; otherwise replay it through the full-rebuild path.
+        if (reconfigureProbeStartNs != 0L && isKeyframe(annexB)) {
+            val probeStartNs = reconfigureProbeStartNs
+            val confirmed = queued && d.awaitReconfiguredFrame(
+                ptsUs,
+                reconfigureTargetWidth,
+                reconfigureTargetHeight,
+                RECONFIGURE_PROBE_TIMEOUT_MS,
+            )
+            val elapsedNs = SystemClock.elapsedRealtimeNanos() - probeStartNs
+            if (confirmed) {
+                perf.onCodecReconfigure(
+                    AirPlayPerf.ReconfigureEvent.CONFIRMED,
+                    elapsedNs,
+                    reconfigureTarget,
+                )
+                Logger.i("Mirror: no-flush CSD reconfigure confirmed for $reconfigureTarget")
+                reconfigureProbeStartNs = 0L
+            } else {
+                perf.onCodecReconfigure(
+                    AirPlayPerf.ReconfigureEvent.FALLBACK,
+                    elapsedNs,
+                    reconfigureTarget,
+                )
+                Logger.w("Mirror: no-flush CSD probe validation failed — rebuilding")
+                reconfigureProbeStartNs = 0L
+                perf.onCodecTimingReset("csd_probe_failed_rebuild")
+                rebuildDecoder(liveSurface)
+                decoder?.let { rebuilt ->
+                    awaitingKeyframe = false
+                    rebuilt.decodeNalUnit(annexB, ptsUs, frame.receivedNs)
+                } ?: perf.onFrameDropped(AirPlayPerf.DropReason.NO_DECODER)
+            }
+        }
         framePtsUs += FRAME_INTERVAL_US
+    }
+
+    /** Counts every Annex-B NAL in the access unit without logging per-frame details. */
+    private fun inspectNalUnits(annexB: ByteArray) {
+        var i = 0
+        while (i + 3 < annexB.size) {
+            val startCodeLength = when {
+                i + 4 < annexB.size && annexB[i].toInt() == 0 && annexB[i + 1].toInt() == 0 &&
+                    annexB[i + 2].toInt() == 0 && annexB[i + 3].toInt() == 1 -> 4
+                annexB[i].toInt() == 0 && annexB[i + 1].toInt() == 0 &&
+                    annexB[i + 2].toInt() == 1 -> 3
+                else -> 0
+            }
+            if (startCodeLength != 0 && i + startCodeLength < annexB.size) {
+                perf.onNalUnit(annexB[i + startCodeLength].toInt() and 0x1F)
+                i += startCodeLength
+            } else {
+                i++
+            }
+        }
     }
 
     /** True if the Annex-B frame contains an IDR NAL unit (type 5) — a decodable resync point. */
@@ -273,6 +420,6 @@ class MirrorStreamServer(
         private const val QUEUE_CAPACITY = 90                  // ~1.5s @60fps before dropping
         private const val SURFACE_WAIT_TRIES = 50
         private const val SURFACE_WAIT_MS = 100L
+        private const val RECONFIGURE_PROBE_TIMEOUT_MS = 250L
     }
 }
-

@@ -1,5 +1,7 @@
 ﻿package com.weekd.miracastreceiver.airplay
 
+import android.os.SystemClock
+import android.util.Log
 import com.weekd.miracastreceiver.airplay.handshake.FairPlay
 import com.weekd.miracastreceiver.airplay.handshake.InfoResponder
 import com.weekd.miracastreceiver.airplay.handshake.PairingKeys
@@ -592,11 +594,17 @@ open class RtspHandler(
         // for phase 1, byte 14 is the mode (0..3). Confirms which path a given sender uses.
         val verMode = if (b.size >= 16) " v=0x%02x mode=%d".format(b[4].toInt() and 0xFF, b[14].toInt() and 0xFF)
                       else if (b.size >= 5) " v=0x%02x".format(b[4].toInt() and 0xFF) else ""
+        val fairPlayStartNs = SystemClock.elapsedRealtimeNanos()
         val body = when (b.size) {
             16 -> fp.setup(b)
             164 -> fp.handshake(b)
             else -> throw IllegalArgumentException("unexpected fp-setup size ${b.size}")
         }
+        Log.i(
+            AirPlayPerf.TAG,
+            "fairPlaySetup inputBytes=${b.size} outputBytes=${body.size} " +
+                "durationMs=${(SystemClock.elapsedRealtimeNanos() - fairPlayStartNs) / 1_000_000.0}",
+        )
         Logger.i("fp-setup phase (${b.size}B in → ${body.size}B out)$verMode OK")
         RtspResponse(200, "OK", bodyBytes = body, contentType = OCTET_STREAM, protocol = request.responseProtocol())
     } catch (e: Exception) {
@@ -624,7 +632,13 @@ open class RtspHandler(
         isMirrorSession = true
         val ekey = req["ekey"] as? ByteArray
         if (ekey != null) {
+            val fairPlayDecryptStartNs = SystemClock.elapsedRealtimeNanos()
             val aesKey = fairPlay!!.decrypt(ekey)
+            Log.i(
+                AirPlayPerf.TAG,
+                "fairPlayKeyDecrypt inputBytes=${ekey.size} outputBytes=${aesKey.size} " +
+                    "durationMs=${(SystemClock.elapsedRealtimeNanos() - fairPlayDecryptStartNs) / 1_000_000.0}",
+            )
             val ecdhSecret = pairingSession?.sharedSecret ?: error("mirror SETUP before pair-verify")
             val aesIv = (req["eiv"] as? ByteArray) ?: ByteArray(16)
             val senderTimingPort = (req["timingPort"] as? Long)?.toInt() ?: 0
@@ -1013,4 +1027,3 @@ private fun RtspRequest.responseProtocol(): String =
 /** True if the body is an Apple binary plist (AirPlay 2 mirroring SETUP), vs legacy SDP. */
 private fun RtspRequest.isPlistBody(): Boolean =
     bodyBytes.size >= 8 && String(bodyBytes, 0, 8, Charsets.US_ASCII) == "bplist00"
-
