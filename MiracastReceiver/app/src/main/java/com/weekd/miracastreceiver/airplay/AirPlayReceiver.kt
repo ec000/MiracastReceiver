@@ -60,6 +60,12 @@ class AirPlayReceiver(
     private val pinAuthEnabled: Boolean = false,
     /** Lazy Surface provider — called only for video streams when RECORD arrives. */
     private val videoSurfaceProvider: () -> Surface?,
+    /** Captures and displays the current mirror frame before an in-place resolution change. */
+    private val onMirrorTransitionStart: (timeoutMs: Long) -> Boolean = { false },
+    /** Starts actual-Surface sampling after the new-size frame has been released. */
+    private val onMirrorTransitionFrameReleased: () -> Unit = {},
+    /** Applies the SPS-derived source aspect ratio immediately on the mirror UI. */
+    private val onMirrorSourceSizeChanged: (width: Int, height: Int) -> Unit = { _, _ -> },
     private val onStateChanged: (AirPlayState) -> Unit = {},
     /**
      * Called with the sender name when a streaming session starts (RECORD received).
@@ -149,6 +155,7 @@ class AirPlayReceiver(
         Logger.i("AirPlayReceiver starting (displayName='$displayName')")
         scope.launch {
             try {
+                VideoDecoder.prewarmHardwareDecoder()
                 startTimingHandler()
                 startMdnsService()
                 startRtspHandler()
@@ -451,7 +458,17 @@ class AirPlayReceiver(
     private fun startMirrorStream(streamConnectionId: Long): Int {
         val aesKey = mirrorAesKey ?: run { Logger.e("mirror stream start before keys set"); return 0 }
         val ecdhSecret = mirrorEcdhSecret ?: return 0
-        return MirrorStreamServer(aesKey, ecdhSecret, streamConnectionId, videoSurfaceProvider, mirrorWidth, mirrorHeight)
+        return MirrorStreamServer(
+            aesKey,
+            ecdhSecret,
+            streamConnectionId,
+            videoSurfaceProvider,
+            mirrorWidth,
+            mirrorHeight,
+            onMirrorTransitionStart,
+            onMirrorTransitionFrameReleased,
+            onMirrorSourceSizeChanged,
+        )
             .also { mirrorServer = it; it.start(scope); videoPlaying = true; emitNowPlaying() }
             .dataPort
             .also { Logger.i("Mirror data server started on port $it") }
@@ -615,4 +632,3 @@ class AirPlayReceiver(
         private const val MAX_AUDIO_PACKET_BYTES = 16 * 1024
     }
 }
-

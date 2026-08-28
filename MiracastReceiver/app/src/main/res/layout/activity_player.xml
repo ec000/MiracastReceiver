@@ -26,6 +26,16 @@
         android:layout_gravity="center"
         android:visibility="gone" />
 
+    <!-- 横竖屏重配时暂存上一帧；新 Surface 内容确认非黑后立即隐藏。 -->
+    <ImageView
+        android:id="@+id/airplay_transition_mask"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:background="#000000"
+        android:contentDescription="AirPlay 画面切换遮罩"
+        android:scaleType="fitCenter"
+        android:visibility="gone" />
+
     <!-- 图片轮播视图 -->
     <ImageView
         android:id="@+id/image_view"

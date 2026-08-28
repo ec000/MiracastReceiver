@@ -23,6 +23,7 @@ import com.weekd.miracastreceiver.dlna.UpnpHttpServer
 import com.weekd.miracastreceiver.miracast.WfdRootHelper
 import com.weekd.miracastreceiver.miracast.WfdServer
 import com.weekd.miracastreceiver.miracast.WifiDirectManager
+import com.weekd.miracastreceiver.ui.MirrorTransitionMaskBridge
 import com.weekd.miracastreceiver.utils.NetworkUtils
 import timber.log.Timber
 import java.util.UUID
@@ -83,7 +84,10 @@ class CastReceiverService : Service() {
 
         val mirrorResolution = getBestDisplayResolution()
         val deviceName = DeviceInfoProvider(this).getDeviceName()
-        Timber.i("AirPlay mirror advertised resolution: ${mirrorResolution.first}x${mirrorResolution.second}")
+        Timber.i(
+            "AirPlay mirror advertised profile: ${mirrorResolution.first}x${mirrorResolution.second}@60 " +
+                "(Phase 6 smooth-motion test)",
+        )
 
         // 初始化 AirPlay 2 接收器（基于 PhairPlay 实现，支持 iOS 屏幕镜像）
         airPlayReceiver = AirPlayReceiver(
@@ -93,6 +97,11 @@ class CastReceiverService : Service() {
             mirrorHeight = mirrorResolution.second,
             audioEnabled = true,
             videoSurfaceProvider = { com.weekd.miracastreceiver.ui.PlayerActivity.mirrorSurface },
+            onMirrorTransitionStart = { timeoutMs -> MirrorTransitionMaskBridge.capture(timeoutMs) },
+            onMirrorTransitionFrameReleased = { MirrorTransitionMaskBridge.onReconfiguredFrameReleased() },
+            onMirrorSourceSizeChanged = { width, height ->
+                MirrorTransitionMaskBridge.onSourceSizeChanged(width, height)
+            },
             onStateChanged = { state ->
                 Timber.i("AirPlay state: $state")
                 if (state == com.weekd.miracastreceiver.airplay.AirPlayState.CONNECTED && !airPlayPlayerStarted) {
@@ -153,8 +162,12 @@ class CastReceiverService : Service() {
                 height = mode.physicalHeight
             }
         }
-        val longSide = maxOf(width, height).coerceIn(1280, 3840)
-        val shortSide = minOf(width, height).coerceIn(720, 2160)
+        // Phase 6 A/B profile: asking the iPhone to encode a 4K H.264 mirror produced only
+        // ~34.9 incoming frames/s even though the receiver decoded every supplied frame. Cap the
+        // advertised canvas at 1080p so the sender can trade spatial resolution for a true 60fps
+        // mirror stream. The actual portrait/landscape dimensions still come from each SPS.
+        val longSide = maxOf(width, height).coerceIn(1280, 1920)
+        val shortSide = minOf(width, height).coerceIn(720, 1080)
         return longSide to shortSide
     }
 

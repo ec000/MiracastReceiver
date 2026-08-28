@@ -96,6 +96,8 @@ class PlayerActivity : AppCompatActivity() {
 
     private lateinit var playerView: PlayerView
     private lateinit var mirrorSurfaceView: SurfaceView
+    private lateinit var mirrorTransitionMaskView: ImageView
+    private lateinit var mirrorTransitionMaskController: MirrorTransitionMaskController
     private lateinit var imageView: ImageView
     private lateinit var tvStatus: TextView
     private lateinit var tvTitle: TextView
@@ -191,6 +193,12 @@ class PlayerActivity : AppCompatActivity() {
     private fun initViews() {
         playerView = findViewById(R.id.player_view)
         mirrorSurfaceView = findViewById(R.id.airplay_mirror_surface)
+        mirrorTransitionMaskView = findViewById(R.id.airplay_transition_mask)
+        mirrorTransitionMaskController = MirrorTransitionMaskController(
+            mirrorSurfaceView,
+            mirrorTransitionMaskView,
+        )
+        MirrorTransitionMaskBridge.attach(mirrorTransitionMaskController)
         imageView = findViewById(R.id.image_view)
         tvStatus = findViewById(R.id.tv_status)
         tvTitle = findViewById(R.id.tv_title)
@@ -1013,6 +1021,7 @@ class PlayerActivity : AppCompatActivity() {
         window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         // RTP 接收器归 WfdServer 所有（会话结束时由它停止），这里不要碰
         mirrorSurface = null
+        MirrorTransitionMaskBridge.detach(mirrorTransitionMaskController)
         player?.release()
         player = null
         reportPlaybackStopped()

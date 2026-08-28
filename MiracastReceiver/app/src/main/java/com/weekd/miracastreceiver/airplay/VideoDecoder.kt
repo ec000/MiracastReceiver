@@ -2,6 +2,8 @@
 
 import android.media.MediaCodec
 import android.media.MediaCodecInfo
+import android.media.ImageReader
+import android.graphics.ImageFormat
 import android.media.MediaFormat
 import android.os.Build
 import android.os.SystemClock
@@ -164,6 +166,12 @@ class VideoDecoder(
             setInteger("vendor.qti-ext-dec-low-latency.enable", 1)  // 高通
             setInteger("vendor.low-latency.enable", 1)              // 部分联发科/展锐
             setInteger(MediaFormat.KEY_PRIORITY, 0)            // 0 = 实时任务
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                // Keep MTK DVFS at a level suitable for 4K60 mirror/video instead of waiting for
+                // several overloaded frames before raising decoder clocks.
+                setFloat(MediaFormat.KEY_OPERATING_RATE, TARGET_OPERATING_RATE)
+            }
+            setInteger(MediaFormat.KEY_FRAME_RATE, TARGET_FRAME_RATE)
         }
 
         // Create the hardware H.264 decoder.
@@ -522,6 +530,64 @@ class VideoDecoder(
 
         private const val INPUT_BUFFER_TIMEOUT_US = 100_000L
         private const val NO_OUTPUT_PTS = Long.MIN_VALUE
+        private const val TARGET_FRAME_RATE = 60
+        private const val TARGET_OPERATING_RATE = 60f
+        private const val PREWARM_SIZE = 128
+
+        @Volatile
+        private var prewarmAttempted = false
+
+        /**
+         * Pays MTK's one-time codec service/startup cost before AirPlay is advertised. On the test
+         * TV the first real codec.start() blocked for 3.24s, overflowed the queue and evicted the
+         * only IDR; every later decoder start completed in roughly 100ms.
+         */
+        @Synchronized
+        fun prewarmHardwareDecoder(): Boolean {
+            if (prewarmAttempted) return true
+            prewarmAttempted = true
+            val startedNs = SystemClock.elapsedRealtimeNanos()
+            var codec: MediaCodec? = null
+            var reader: ImageReader? = null
+            var codecStarted = false
+            return try {
+                reader = ImageReader.newInstance(
+                    PREWARM_SIZE,
+                    PREWARM_SIZE,
+                    ImageFormat.YUV_420_888,
+                    2,
+                )
+                val format = MediaFormat.createVideoFormat(
+                    MediaFormat.MIMETYPE_VIDEO_AVC,
+                    PREWARM_SIZE,
+                    PREWARM_SIZE,
+                ).apply {
+                    setInteger("low-latency", 1)
+                    setInteger(MediaFormat.KEY_PRIORITY, 0)
+                    setInteger(MediaFormat.KEY_FRAME_RATE, TARGET_FRAME_RATE)
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                        setFloat(MediaFormat.KEY_OPERATING_RATE, TARGET_OPERATING_RATE)
+                    }
+                }
+                codec = MediaCodec.createDecoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+                codec.configure(format, reader.surface, null, 0)
+                codec.start()
+                codecStarted = true
+                Logger.i(
+                    "H.264 decoder prewarm completed in " +
+                        "${(SystemClock.elapsedRealtimeNanos() - startedNs) / 1_000_000.0}ms " +
+                        "(${codec.name})",
+                )
+                true
+            } catch (e: Exception) {
+                Logger.w("H.264 decoder prewarm skipped: ${e.javaClass.simpleName}: ${e.message}")
+                false
+            } finally {
+                if (codecStarted) runCatching { codec?.stop() }
+                runCatching { codec?.release() }
+                runCatching { reader?.close() }
+            }
+        }
 
         /**
          * Parses the H.264 SPS NAL unit to extract the actual video resolution.

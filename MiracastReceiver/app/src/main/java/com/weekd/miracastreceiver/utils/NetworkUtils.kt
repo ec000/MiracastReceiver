@@ -26,9 +26,17 @@ object NetworkUtils {
             ?: return false
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-            val network = cm.activeNetwork ?: return false
-            val capabilities = cm.getNetworkCapabilities(network) ?: return false
-            return capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            val network = cm.activeNetwork
+            val capabilities = network?.let(cm::getNetworkCapabilities)
+            if (capabilities?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) == true) {
+                return true
+            }
+
+            // Some Android TV builds briefly (and occasionally permanently) hide the default
+            // Network object from a freshly installed app even while wlan0 already has a usable
+            // address. Do not leave the receiver service stopped in that state: an assigned local
+            // IPv4 address is sufficient for the LAN-only AirPlay/DLNA listeners.
+            return getLocalIpAddress() != null
         }
 
         @Suppress("DEPRECATION")

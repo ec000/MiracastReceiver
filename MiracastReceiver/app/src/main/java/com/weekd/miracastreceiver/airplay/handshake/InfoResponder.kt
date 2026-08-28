@@ -60,6 +60,9 @@ object InfoResponder {
                     "heightPixels" to height.toLong(),
                     "rotation" to false,
                     "refreshRate" to (1.0 / 60.0),
+                    // Advisory maximum used by the iPhone's adaptive mirror encoder. Resolution
+                    // is capped at 1080p by CastReceiverService for this 60fps A/B test.
+                    "maxFPS" to 60L,
                     "overscanned" to false,   // false = macOS uses the full advertised resolution
                     "features" to 14L
                 )
@@ -80,4 +83,3 @@ object InfoResponder {
     private const val MODEL = "AppleTV5,3"
     private const val SOURCE_VERSION = "220.68"
 }
-

@@ -39,6 +39,9 @@ class MirrorStreamServer(
     private val surfaceProvider: () -> Surface?,
     private val width: Int = 1920,
     private val height: Int = 1080,
+    private val onMirrorTransitionStart: (timeoutMs: Long) -> Boolean = { false },
+    private val onMirrorTransitionFrameReleased: () -> Unit = {},
+    private val onMirrorSourceSizeChanged: (width: Int, height: Int) -> Unit = { _, _ -> },
 ) {
     private sealed class Item
     private class Config(val sps: ByteArray, val pps: ByteArray) : Item()
@@ -46,6 +49,7 @@ class MirrorStreamServer(
         val annexB: ByteArray,
         val receivedNs: Long,
         val enqueuedNs: Long,
+        val isKeyframe: Boolean,
     ) : Item()
 
     private val cipher = MirrorCrypto.streamCipher(aesKey, ecdhSecret, streamConnectionId)
@@ -73,6 +77,7 @@ class MirrorStreamServer(
     private var reconfigureTarget = "unknown"
     private var reconfigureTargetWidth = 0
     private var reconfigureTargetHeight = 0
+    private var transitionMaskPending = false
 
     /** The OS-assigned TCP port macOS should connect to (returned in the SETUP response). */
     val dataPort: Int get() = serverSocket.localPort
@@ -129,7 +134,14 @@ class MirrorStreamServer(
                         inspectNalUnits(annexB)
                         perf.onNalAssembly(SystemClock.elapsedRealtimeNanos() - assemblyStartNs)
                         if (annexB.isNotEmpty()) {
-                            enqueue(Frame(annexB, receivedNs, SystemClock.elapsedRealtimeNanos()))
+                            enqueue(
+                                Frame(
+                                    annexB,
+                                    receivedNs,
+                                    SystemClock.elapsedRealtimeNanos(),
+                                    isKeyframe(annexB),
+                                ),
+                            )
                         }
                     }
                     1 -> parseConfig(payload)?.let {
@@ -153,8 +165,26 @@ class MirrorStreamServer(
         framesIn++
         StreamStats.videoFramesTotal++
         if (!queue.offer(item)) {
-            val dropped = queue.poll()
-            queue.offer(item)
+            // During a cold decoder start the first IDR can sit at the head while MTK blocks in
+            // codec.start(). Never evict that recovery point for a newer P-frame: doing so leaves
+            // the whole first session waiting for another IDR (which may not arrive for seconds).
+            val queuedRecoveryPoint = queue.any {
+                it is Config || (it is Frame && it.isKeyframe)
+            }
+            val preserveQueuedRecovery = item is Frame && !item.isKeyframe && queuedRecoveryPoint
+            val dropped = if (preserveQueuedRecovery) {
+                item
+            } else {
+                // A new IDR belongs after its Config. If the Config is still queued, evict a
+                // non-keyframe video item instead of accidentally discarding the configuration.
+                val removable = if (item is Frame && item.isKeyframe && queue.any { it is Config }) {
+                    queue.firstOrNull { it is Frame && !it.isKeyframe }
+                } else {
+                    null
+                }
+                if (removable != null && queue.remove(removable)) removable else queue.poll()
+            }
+            if (!preserveQueuedRecovery) queue.offer(item)
             framesDropped++
             perf.onQueueItemDropped(dropped is Frame)
             awaitingKeyframe = true        // a frame was lost — resync the decoder at the next IDR
@@ -214,21 +244,24 @@ class MirrorStreamServer(
             surface === configuredSurface) return
         lastSps = sps
         lastPps = pps
+        val sc = MirrorCrypto.START_CODE
+        val parsedTarget = VideoDecoder.parseSpsResolution(sc + sps)
+        val target = parsedTarget?.let { "${it.first}x${it.second}" } ?: "unknown"
+        reconfigureTarget = target
+        reconfigureTargetWidth = parsedTarget?.first ?: 0
+        reconfigureTargetHeight = parsedTarget?.second ?: 0
 
         // Second optimization variable: submit new CSD without MTK's ~330ms synchronous flush.
         // The next IDR and its output crop are probed; any rejection falls back to a full rebuild.
         if (d != null && d.isHealthy && surface === configuredSurface) {
-            val sc = MirrorCrypto.START_CODE
+            transitionMaskPending = onMirrorTransitionStart(TRANSITION_CAPTURE_TIMEOUT_MS)
+            Logger.i("Mirror: transition mask ${if (transitionMaskPending) "armed" else "unavailable"}")
+            parsedTarget?.let { onMirrorSourceSizeChanged(it.first, it.second) }
             val startedNs = SystemClock.elapsedRealtimeNanos()
-            val parsedTarget = VideoDecoder.parseSpsResolution(sc + sps)
-            val target = parsedTarget?.let { "${it.first}x${it.second}" } ?: "unknown"
             val queued = d.tryQueueCsdReconfigure(sc + sps, sc + pps)
             val elapsedNs = SystemClock.elapsedRealtimeNanos() - startedNs
             if (queued) {
                 reconfigureProbeStartNs = startedNs
-                reconfigureTarget = target
-                reconfigureTargetWidth = parsedTarget?.first ?: 0
-                reconfigureTargetHeight = parsedTarget?.second ?: 0
                 awaitingKeyframe = true
                 perf.onCodecReconfigure(
                     AirPlayPerf.ReconfigureEvent.ATTEMPT_QUEUED,
@@ -241,6 +274,7 @@ class MirrorStreamServer(
             perf.onCodecReconfigure(AirPlayPerf.ReconfigureEvent.FALLBACK, elapsedNs, target)
             perf.onCodecTimingReset("csd_queue_failed_rebuild")
         }
+        parsedTarget?.let { onMirrorSourceSizeChanged(it.first, it.second) }
         rebuildDecoder(surface)
     }
 
@@ -304,7 +338,7 @@ class MirrorStreamServer(
         if (awaitingKeyframe) {
             // After a dropped frame the stream is reference-broken; skip until the next IDR so we
             // don't feed the decoder predicted frames with missing references (which smear/blocky).
-            if (!isKeyframe(annexB)) {
+            if (!frame.isKeyframe) {
                 perf.onFrameDropped(AirPlayPerf.DropReason.AWAITING_IDR)
                 return
             }
@@ -317,7 +351,7 @@ class MirrorStreamServer(
 
         // Runtime CSD may be accepted but ignored by a vendor codec. Confirm the first new IDR is
         // released with the target output crop; otherwise replay it through the full-rebuild path.
-        if (reconfigureProbeStartNs != 0L && isKeyframe(annexB)) {
+        if (reconfigureProbeStartNs != 0L && frame.isKeyframe) {
             val probeStartNs = reconfigureProbeStartNs
             val confirmed = queued && d.awaitReconfiguredFrame(
                 ptsUs,
@@ -334,6 +368,7 @@ class MirrorStreamServer(
                 )
                 Logger.i("Mirror: no-flush CSD reconfigure confirmed for $reconfigureTarget")
                 reconfigureProbeStartNs = 0L
+                signalTransitionFrameReleased()
             } else {
                 perf.onCodecReconfigure(
                     AirPlayPerf.ReconfigureEvent.FALLBACK,
@@ -346,11 +381,34 @@ class MirrorStreamServer(
                 rebuildDecoder(liveSurface)
                 decoder?.let { rebuilt ->
                     awaitingKeyframe = false
-                    rebuilt.decodeNalUnit(annexB, ptsUs, frame.receivedNs)
+                    val replayed = rebuilt.decodeNalUnit(annexB, ptsUs, frame.receivedNs)
+                    if (replayed) {
+                        rebuilt.awaitReconfiguredFrame(
+                            ptsUs,
+                            reconfigureTargetWidth,
+                            reconfigureTargetHeight,
+                            RECONFIGURE_PROBE_TIMEOUT_MS,
+                        )
+                        signalTransitionFrameReleased()
+                    }
                 } ?: perf.onFrameDropped(AirPlayPerf.DropReason.NO_DECODER)
             }
+        } else if (transitionMaskPending && queued && frame.isKeyframe) {
+            d.awaitReconfiguredFrame(
+                ptsUs,
+                reconfigureTargetWidth,
+                reconfigureTargetHeight,
+                RECONFIGURE_PROBE_TIMEOUT_MS,
+            )
+            signalTransitionFrameReleased()
         }
         framePtsUs += FRAME_INTERVAL_US
+    }
+
+    private fun signalTransitionFrameReleased() {
+        if (!transitionMaskPending) return
+        transitionMaskPending = false
+        onMirrorTransitionFrameReleased()
     }
 
     /** Counts every Annex-B NAL in the access unit without logging per-frame details. */
@@ -421,5 +479,6 @@ class MirrorStreamServer(
         private const val SURFACE_WAIT_TRIES = 50
         private const val SURFACE_WAIT_MS = 100L
         private const val RECONFIGURE_PROBE_TIMEOUT_MS = 250L
+        private const val TRANSITION_CAPTURE_TIMEOUT_MS = 120L
     }
 }
