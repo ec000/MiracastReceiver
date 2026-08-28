@@ -85,8 +85,8 @@ class CastReceiverService : Service() {
         val mirrorResolution = getBestDisplayResolution()
         val deviceName = DeviceInfoProvider(this).getDeviceName()
         Timber.i(
-            "AirPlay mirror advertised profile: ${mirrorResolution.first}x${mirrorResolution.second}@60 " +
-                "(Phase 6 smooth-motion test)",
+            "AirPlay mirror advertised profile: ${mirrorResolution.first}x${mirrorResolution.second}@30 " +
+                "(Phase 7 paced 4K30 test)",
         )
 
         // 初始化 AirPlay 2 接收器（基于 PhairPlay 实现，支持 iOS 屏幕镜像）
@@ -162,12 +162,11 @@ class CastReceiverService : Service() {
                 height = mode.physicalHeight
             }
         }
-        // Phase 6 A/B profile: asking the iPhone to encode a 4K H.264 mirror produced only
-        // ~34.9 incoming frames/s even though the receiver decoded every supplied frame. Cap the
-        // advertised canvas at 1080p so the sender can trade spatial resolution for a true 60fps
-        // mirror stream. The actual portrait/landscape dimensions still come from each SPS.
-        val longSide = maxOf(width, height).coerceIn(1280, 1920)
-        val shortSide = minOf(width, height).coerceIn(720, 1080)
+        // Phase 7 profile: expose the panel's 4K canvas again, but ask the sender for a sustainable
+        // 30fps instead of an unstable ~35fps 4K stream. The actual portrait/landscape dimensions
+        // still come from each SPS and are aspect-fitted by the player.
+        val longSide = maxOf(width, height).coerceIn(1280, 3840)
+        val shortSide = minOf(width, height).coerceIn(720, 2160)
         return longSide to shortSide
     }
 

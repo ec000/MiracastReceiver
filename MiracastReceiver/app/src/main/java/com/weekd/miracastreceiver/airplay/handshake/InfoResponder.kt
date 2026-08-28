@@ -59,10 +59,10 @@ object InfoResponder {
                     "widthPixels" to width.toLong(),
                     "heightPixels" to height.toLong(),
                     "rotation" to false,
-                    "refreshRate" to (1.0 / 60.0),
-                    // Advisory maximum used by the iPhone's adaptive mirror encoder. Resolution
-                    // is capped at 1080p by CastReceiverService for this 60fps A/B test.
-                    "maxFPS" to 60L,
+                    "refreshRate" to (1.0 / 30.0),
+                    // Ask the iPhone for a sustainable, evenly paced 4K30 stream. This is advisory;
+                    // the receiver also bounds presentation cadence if the sender runs slightly fast.
+                    "maxFPS" to 30L,
                     "overscanned" to false,   // false = macOS uses the full advertised resolution
                     "features" to 14L
                 )

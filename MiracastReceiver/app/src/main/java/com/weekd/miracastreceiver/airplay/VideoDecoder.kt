@@ -55,6 +55,7 @@ class VideoDecoder(
         fun onCodecInputDropped()
         fun onCodecOutput(presentationTimeUs: Long, outputNs: Long)
         fun onFrameReleased(presentationTimeUs: Long, releasedNs: Long)
+        fun onOutputFrameDropped(presentationTimeUs: Long)
     }
 
     // The underlying hardware decoder — null until initialize() is called
@@ -98,6 +99,13 @@ class VideoDecoder(
 
     @Volatile
     private var latestOutputHeight = 0
+
+    /** Requested by a CSD transition so its first decoded frame is never pacing-dropped. */
+    @Volatile
+    private var pacingResetRequested = true
+
+    /** Next Surface presentation slot; uses the System.nanoTime() timebase required by MediaCodec. */
+    private var nextRenderNs = NO_RENDER_DEADLINE
 
     /**
      * Initializes the MediaCodec decoder with the video stream parameters from the SDP.
@@ -239,13 +247,36 @@ class VideoDecoder(
                         index >= 0 -> {
                             val outputNs = SystemClock.elapsedRealtimeNanos()
                             performanceObserver?.onCodecOutput(bufferInfo.presentationTimeUs, outputNs)
-                            codec.releaseOutputBuffer(index, true)
-                            performanceObserver?.onFrameReleased(
-                                bufferInfo.presentationTimeUs,
-                                SystemClock.elapsedRealtimeNanos(),
-                            )
-                            latestReleasedPtsUs = bufferInfo.presentationTimeUs
-                            synchronized(outputSignal) { outputSignal.notifyAll() }
+                            if (pacingResetRequested) {
+                                nextRenderNs = NO_RENDER_DEADLINE
+                                pacingResetRequested = false
+                            }
+
+                            val renderClockNs = System.nanoTime()
+                            if (nextRenderNs == NO_RENDER_DEADLINE ||
+                                renderClockNs - nextRenderNs > MAX_PACING_LAG_NS
+                            ) {
+                                // Start/re-anchor at the live edge after startup, a stall, or resume.
+                                nextRenderNs = renderClockNs
+                            }
+
+                            if (nextRenderNs - renderClockNs >= TARGET_FRAME_INTERVAL_NS) {
+                                // The sender is faster than 30fps. Decode every frame so H.264
+                                // references remain intact, but intentionally skip this output to
+                                // keep Surface scheduling bounded to one frame of look-ahead.
+                                codec.releaseOutputBuffer(index, false)
+                                performanceObserver?.onOutputFrameDropped(bufferInfo.presentationTimeUs)
+                            } else {
+                                val renderNs = maxOf(renderClockNs, nextRenderNs)
+                                codec.releaseOutputBuffer(index, renderNs)
+                                nextRenderNs = renderNs + TARGET_FRAME_INTERVAL_NS
+                                performanceObserver?.onFrameReleased(
+                                    bufferInfo.presentationTimeUs,
+                                    SystemClock.elapsedRealtimeNanos(),
+                                )
+                                latestReleasedPtsUs = bufferInfo.presentationTimeUs
+                                synchronized(outputSignal) { outputSignal.notifyAll() }
+                            }
                         }
                         index == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
                             val outputFormat = codec.outputFormat
@@ -299,6 +330,7 @@ class VideoDecoder(
         val codec = mediaCodec ?: return false
         if (!isInitialized || !isHealthy) return false
 
+        pacingResetRequested = true
         return try {
             val codecConfig = ByteArray(spsBytes.size + ppsBytes.size)
             System.arraycopy(spsBytes, 0, codecConfig, 0, spsBytes.size)
@@ -444,11 +476,9 @@ class VideoDecoder(
     }
 
     /*
-     * 送显策略（原 releaseOutputBuffers 的注释，逻辑已移入输出线程）：
-     * 一律 releaseOutputBuffer(index, true) 立即渲染，刻意**不**做定时送显来对齐音画 ——
-     * 这个 Surface 的 BufferQueue 只有约 3 帧，任何等待都会迅速反压到解码器，
-     * 导致上游队列积压、延迟飙升并丢帧（丢帧即花屏）。
-     * 音画对齐靠 AudioStreamServer 保持音频路径低延迟来实现。
+     * 4K30 送显策略：MediaCodec 仍解码每个输入帧，保证 H.264 引用链完整；
+     * Surface 输出按 30Hz 定时发布。发送端短时超过 30fps 时只丢解码后的显示帧，
+     * 并把预排期严格限制在一个帧间隔内，避免 Surface BufferQueue 反压和延迟累积。
      */
 
     /** Reads the decoder's true display size (honouring the crop rectangle) for StreamingScreen. */
@@ -514,6 +544,8 @@ class VideoDecoder(
         } finally {
             mediaCodec = null
             isInitialized = false
+            nextRenderNs = NO_RENDER_DEADLINE
+            pacingResetRequested = true
         }
     }
 
@@ -530,8 +562,12 @@ class VideoDecoder(
 
         private const val INPUT_BUFFER_TIMEOUT_US = 100_000L
         private const val NO_OUTPUT_PTS = Long.MIN_VALUE
-        private const val TARGET_FRAME_RATE = 60
+        private const val TARGET_FRAME_RATE = 30
+        // Keep decoder DVFS headroom at 60 even though content/display cadence is 30fps.
         private const val TARGET_OPERATING_RATE = 60f
+        private const val TARGET_FRAME_INTERVAL_NS = 1_000_000_000L / TARGET_FRAME_RATE
+        private const val MAX_PACING_LAG_NS = TARGET_FRAME_INTERVAL_NS * 2
+        private const val NO_RENDER_DEADLINE = Long.MIN_VALUE
         private const val PREWARM_SIZE = 128
 
         @Volatile

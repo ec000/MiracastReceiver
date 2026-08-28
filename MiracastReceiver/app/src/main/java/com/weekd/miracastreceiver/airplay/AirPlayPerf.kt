@@ -89,6 +89,7 @@ internal class AirPlayPerf(private val queueCapacity: Int) : VideoDecoder.Perfor
     private val frameDecodedInput = Counter()
     private val frameDecodedOutput = Counter()
     private val frameRendered = Counter()
+    private val pacingOutputDrops = Counter()
     private val frameDropped = Counter()
     private val enqueued = Counter()
     private val dequeued = Counter()
@@ -137,8 +138,8 @@ internal class AirPlayPerf(private val queueCapacity: Int) : VideoDecoder.Perfor
         lastReportNs = now
         Log.i(
             TAG,
-            "sessionStart queueCapacity=$queueCapacity ptsSource=synthetic_60fps " +
-                "renderDefinition=releaseOutputBuffer_true actualSurfacePresentation=unavailable",
+            "sessionStart queueCapacity=$queueCapacity ptsSource=synthetic_30fps " +
+                "renderDefinition=timed_release_30hz actualSurfacePresentation=unavailable",
         )
         executor.scheduleAtFixedRate(
             { runCatching { reportWindow() }.onFailure { Log.e(TAG, "report failed", it) } },
@@ -157,7 +158,8 @@ internal class AirPlayPerf(private val queueCapacity: Int) : VideoDecoder.Perfor
             "sessionEnd durationMs=$durationMs rxPacketsTotal=${rxPackets.total()} " +
                 "videoPacketsTotal=${videoPackets.total()} frameReceivedTotal=${frameReceived.total()} " +
                 "codecInputTotal=${frameDecodedInput.total()} codecOutputTotal=${frameDecodedOutput.total()} " +
-                "renderTotal=${frameRendered.total()} frameDroppedTotal=${frameDropped.total()} " +
+                "renderTotal=${frameRendered.total()} pacingOutputDropsTotal=${pacingOutputDrops.total()} " +
+                "frameDroppedTotal=${frameDropped.total()} " +
                 "queueMaxEver=${queueMaxEver.get()} timingMisses=${timingMisses.total()} " +
                 "codecReuseAttempts=${codecReuseAttempts.total()} " +
                 "codecReuseConfirmed=${codecReuseConfirmed.total()} " +
@@ -319,6 +321,11 @@ internal class AirPlayPerf(private val queueCapacity: Int) : VideoDecoder.Perfor
         }
     }
 
+    override fun onOutputFrameDropped(presentationTimeUs: Long) {
+        pacingOutputDrops.add()
+        timings.remove(presentationTimeUs)
+    }
+
     @Synchronized
     private fun reportWindow() {
         if (stopped.get()) return
@@ -337,6 +344,7 @@ internal class AirPlayPerf(private val queueCapacity: Int) : VideoDecoder.Perfor
         val inputNow = frameDecodedInput.take()
         val outputNow = frameDecodedOutput.take()
         val renderNow = frameRendered.take()
+        val pacingDropNow = pacingOutputDrops.take()
         val droppedNow = frameDropped.take()
         val enqueueNow = enqueued.take()
         val dequeueNow = dequeued.take()
@@ -373,6 +381,7 @@ internal class AirPlayPerf(private val queueCapacity: Int) : VideoDecoder.Perfor
             "frameReceived=$receivedNow frameDecodedInput=$inputNow frameDecodedOutput=$outputNow " +
                 "frameRendered=$renderNow frameDropped=$droppedNow inputFps=${rate(inputNow, elapsedSec)} " +
                 "outputFps=${rate(outputNow, elapsedSec)} renderFps=${rate(renderNow, elapsedSec)} " +
+                "pacingOutputDrops=$pacingDropNow " +
                 "videoQueueDepth=$currentDepth videoQueueMaxDepth=$maxDepth queueMaxEver=${queueMaxEver.get()} " +
                 "enqueueRate=${rate(enqueueNow, elapsedSec)} dequeueRate=${rate(dequeueNow, elapsedSec)} " +
                 "codecInFlight=${timings.size}",
@@ -400,7 +409,7 @@ internal class AirPlayPerf(private val queueCapacity: Int) : VideoDecoder.Perfor
         Log.i(
             TAG,
             "timingMs(avg/min/max/p95) arrivalDelta=${formatDist(arrivals)} ptsDelta=${formatDist(pts)} " +
-                "ptsNonMonotonic=$nonMonotonicNow ptsSource=synthetic_60fps",
+                "ptsNonMonotonic=$nonMonotonicNow ptsSource=synthetic_30fps",
         )
     }
 
